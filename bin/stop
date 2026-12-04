@@ -1,0 +1,26 @@
+#!/usr/bin/perl -wT
+
+use strict;
+use warnings;
+use diagnostics;
+
+require Lingua::StopWords;
+
+my %reservedWords = (
+	"and" => 1,
+	"not" => 1,
+	"or" => 1,
+	"AND" => 1,
+	"NOT" => 1,
+	"OR" => 1,
+	"(" => 1,
+	")" => 1
+);
+
+foreach (keys(%{Lingua::StopWords::getStopWords('en')})) {
+	$reservedWords{$_} = 1;
+}
+
+foreach (keys(%reservedWords)) {
+	print $_ . "\n";
+}
