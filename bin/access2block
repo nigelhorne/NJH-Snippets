@@ -1,0 +1,448 @@
+#!/usr/bin/env perl
+
+# access2block - read Apache access logs and suggest addresses to deny
+
+use strict;
+use warnings;
+use autodie qw(:all);
+
+use Getopt::Long qw(:config no_ignore_case bundling);
+use Net::CIDR;
+use Pod::Usage;
+use Socket qw(AF_INET AF_INET6 SOCK_STREAM NI_NAMEREQD NI_NUMERICHOST NIx_NOSERV inet_pton getaddrinfo getnameinfo);
+use Time::Local qw(timegm);
+
+my %opt = (
+	threshold => 20,
+	rate => 300,
+	'min-hosts' => 3,
+	ratio => 0.75,
+	'max-prefix' => 16,
+	'max-prefix6' => 32,
+	dns => 1,
+);
+my @allow;
+my @whois_cache;
+
+GetOptions(\%opt,
+	'htaccess|H=s',
+	'allow|a=s' => \@allow,
+	'threshold|t=i',
+	'rate|r=i',
+	'min-hosts|m=i',
+	'ratio=f',
+	'max-prefix=i',
+	'max-prefix6=i',
+	'whois|w!',
+	'dns!',
+	'apache24',
+	'verbose|v',
+	'help|h',
+) or pod2usage(2);
+pod2usage(-verbose => 1) if($opt{'help'});
+pod2usage('No log file given') if((@ARGV == 0) && -t STDIN);
+
+# Requests for these which fail are almost certainly from scanners
+my $probe = qr{
+	(?: wp-login | wp-admin | wp-includes | wp-content | xmlrpc\.php | wlwmanifest
+	| /\.env | /\.git | /\.aws | /\.ssh | /\.svn
+	| phpmyadmin | /pma/ | phpunit | eval-stdin | /vendor/ | /boaform | /HNAP1
+	| /actuator | /solr/ | /manager/html | /owa/ | /autodiscover | /GponForm
+	| \.(?:php\d?|aspx?|jsp)(?:$|\?) )
+}ix;
+
+# These are attacks whether or not the server answered them
+my $attack = qr{
+	(?: \.\./\.\./ | /etc/passwd | /proc/self/ | /bin/(?:ba)?sh\b
+	| \bunion\b.{0,40}\bselect\b | \bsleep\s*\(\s*\d | \binformation_schema\b
+	| <script\b | \$\{jndi: | php://(?:input|filter) | allow_url_include
+	| \b(?:wget|curl)(?:\s|\+|\$\{IFS\})+https?: )
+}ix;
+
+my $bad_agent = qr/sqlmap|nikto|masscan|zgrab|nuclei|dirbuster|gobuster|wpscan|acunetix|nessus|l9explore|l9tcpid/i;
+
+# Crawlers which can be verified by reverse then forward DNS
+my $crawler_agent = qr/googlebot|bingbot|yandex|baiduspider|applebot|duckduckbot|slurp/i;
+my $crawler_host = qr/\.(?:googlebot\.com|google\.com|search\.msn\.com|yandex\.(?:ru|net|com)|baidu\.(?:com|jp)|applebot\.apple\.com|crawl\.yahoo\.net)$/i;
+
+# Never suggest blocking ourselves
+push @allow, qw(127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 ::1/128 fc00::/7 fe80::/10);
+my @allowed = map { to_prefix($_) // die "$0: bad --allow value '$_'\n" } @allow;
+my @denied = $opt{'htaccess'} ? read_htaccess($opt{'htaccess'}) : ();
+
+my %hosts = read_logs(@ARGV);
+
+# Find the offending addresses
+my (%offenders, @protected);
+foreach my $ip(sort keys %hosts) {
+	my $h = $hosts{$ip};
+
+	if(covered($h->{'bits'}, @allowed)) {
+		push @protected, $h->{'bits'};
+		next;
+	}
+	my ($score, $why) = score($h);
+	next if($score < $opt{'threshold'} && !$h->{'crawler'});
+
+	if($h->{'crawler'} && verified_crawler($ip)) {
+		print STDERR "$ip: verified search engine, not blocking\n" if($opt{'verbose'});
+		push @protected, $h->{'bits'};
+		next;
+	}
+	next if($score < $opt{'threshold'});
+	next if(covered($h->{'bits'}, @denied));
+
+	$offenders{$ip} = { score => $score, why => $why };
+}
+
+# Group the offenders by network, to see if a whole range should go
+my (%blocks, %done);
+
+# First try the ISP's network (if --whois), then /24 (IPv4) or /64 (IPv6)
+foreach my $pass($opt{'whois'} ? 'whois' : (), 'subnet') {
+	my %networks;
+
+	foreach my $ip(keys %offenders) {
+		next if($done{$ip});
+		my ($cidr, $owner) = ($pass eq 'whois') ? whois($ip) : (subnet($ip), undef);
+		next unless($cidr);
+		$networks{$cidr} //= { owner => $owner, ips => [] };
+		push @{$networks{$cidr}{'ips'}}, $ip;
+	}
+
+	foreach my $cidr(sort keys %networks) {
+		my @bad = @{$networks{$cidr}{'ips'}};
+		next if(@bad < $opt{'min-hosts'});
+
+		my $prefix = to_prefix($cidr);
+		my ($len) = $cidr =~ m{/(\d+)$};
+		my $max = ($cidr =~ /:/) ? $opt{'max-prefix6'} : $opt{'max-prefix'};
+		if($len < $max) {
+			print STDERR "$cidr is larger than /$max, not blocking all of it\n";
+			next;
+		}
+		if(grep { index($_, $prefix) == 0 } @protected) {
+			print STDERR "$cidr contains a protected address, not blocking all of it\n";
+			next;
+		}
+
+		# Don't block a network where many visitors are behaving
+		my $seen = grep { covered($_->{'bits'}, $prefix) && !covered($_->{'bits'}, @denied) } values %hosts;
+		next if((@bad / $seen) < $opt{'ratio'});
+
+		my $comment = scalar(@bad) . " of $seen addresses seen are hostile";
+		$comment .= " ($networks{$cidr}{owner})" if($networks{$cidr}{'owner'});
+		$blocks{$cidr} = $comment;
+		$done{$_} = 1 foreach(@bad);
+	}
+}
+
+foreach my $ip(grep { !$done{$_} } keys %offenders) {
+	# May be inside a range found on an earlier pass
+	next if(covered($hosts{$ip}{'bits'}, map { to_prefix($_) } keys %blocks));
+	$blocks{$ip} = "score $offenders{$ip}{score}: $offenders{$ip}{why}";
+}
+
+# Comments must be on their own lines, Apache doesn't allow them after a directive
+foreach my $block(sort { to_prefix($a) cmp to_prefix($b) } keys %blocks) {
+	print "# $blocks{$block}\n",
+		($opt{'apache24'} ? 'Require not ip ' : 'deny from '), "$block\n";
+}
+
+exit 0;
+
+# Convert an address or CIDR into a string of bits which can be prefix matched.
+# The first character is the address family.
+sub to_prefix
+{
+	my ($addr, $len) = split(m{/}, shift, 2);
+	my $family = ($addr =~ /:/) ? AF_INET6 : AF_INET;
+
+	# Apache allows partial addresses such as "deny from 10.1"
+	if(($family == AF_INET) && ($addr =~ /^\d+(?:\.\d+){0,2}\.?$/)) {
+		my @octets = split(/\./, $addr);
+		$len //= 8 * @octets;
+		$addr = join('.', @octets, (0) x (4 - @octets));
+	}
+	my $packed = inet_pton($family, $addr);
+	return unless(defined($packed));
+
+	my $bits = unpack('B*', $packed);
+	$len //= length($bits);
+	return unless(($len =~ /^\d+$/) && ($len <= length($bits)));
+
+	return (($family == AF_INET) ? '4' : '6') . substr($bits, 0, $len);
+}
+
+# Is the address inside any of the prefixes?
+sub covered
+{
+	my ($bits, @prefixes) = @_;
+
+	foreach my $prefix(@prefixes) {
+		return 1 if(index($bits, $prefix) == 0);
+	}
+	return 0;
+}
+
+sub read_htaccess
+{
+	my $file = shift;
+	my @rc;
+
+	open(my $fin, '<', $file);
+	while(my $line = <$fin>) {
+		next unless($line =~ /^\s*(?:deny\s+from|require\s+not\s+ip)\s+(.+)/i);
+		# Host names and netmask notation are ignored
+		push @rc, grep { defined } map { to_prefix($_) } split(' ', $1);
+	}
+	close($fin);
+
+	return @rc;
+}
+
+sub read_logs
+{
+	my @files = @_ ? @_ : ('-');
+	my %rc;
+	my %months;
+	@months{qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)} = (0 .. 11);
+	my $quoted = qr/"((?:[^"\\]|\\.)*)"/;
+	my $unparsed = 0;
+
+	foreach my $file(@files) {
+		my $fin;
+		if($file eq '-') {
+			$fin = \*STDIN;
+		} elsif($file =~ /\.gz$/) {
+			open($fin, '-|', 'gzip', '-dc', $file);
+		} else {
+			open($fin, '<', $file);
+		}
+
+		while(my $line = <$fin>) {
+			# Common or combined format, with an optional leading vhost
+			unless($line =~ m{^(?:\S+:\d+\s)?(\S+)\s\S+\s.*?\s\[(\d+)/(\w{3})/(\d{4}):(\d\d):(\d\d):\d\d[^\]]*\]\s$quoted\s(\d{3})\s\S+(?:\s$quoted\s$quoted)?}) {
+				$unparsed++;
+				next;
+			}
+			my ($ip, $day, $month, $year, $hour, $min, $request, $status, $agent) =
+				($1, $2, $3, $4, $5, $6, $7, $8, $10 // '');
+
+			my $h = $rc{$ip};
+			unless($h) {
+				# Skip host names, logged when HostnameLookups is on
+				my $bits = to_prefix($ip) // next;
+				$h = $rc{$ip} = { bits => $bits, total => 0, errors => 0, probes => 0, attacks => 0, peak => 0 };
+			}
+
+			my (undef, $url) = split(' ', $request);
+			$url //= $request;
+			(my $decoded = $url) =~ s/%([0-9a-f]{2})/chr(hex($1))/gie;
+
+			$h->{'total'}++;
+			# Browsers ask for some files unprompted, don't count those
+			$h->{'errors'}++ if(($status =~ /^4/) && ($url !~ /favicon|apple-touch-icon|robots\.txt|\.map$/));
+			$h->{'probes'}++ if(($status >= 300) && ($status != 304) && ($decoded =~ $probe));
+			$h->{'attacks'}++ if(($decoded =~ $attack) || ($agent =~ /\$\{jndi:|\(\)\s*\{/i));
+			$h->{'agent'} = $1 if($agent =~ /($bad_agent)/);
+			$h->{'crawler'} = 1 if($agent =~ $crawler_agent);
+
+			# Requests in the busiest minute
+			my $minute = timegm(0, $min, $hour, $day, $months{$month}, $year);
+			my $count = ++$h->{'minutes'}{$minute};
+			$h->{'peak'} = $count if($count > $h->{'peak'});
+		}
+		close($fin) unless($file eq '-');
+	}
+	print STDERR "Ignored $unparsed unparseable lines\n" if($unparsed);
+
+	return %rc;
+}
+
+sub score
+{
+	my $h = shift;
+	my ($score, @why) = (0);
+
+	if($h->{'attacks'}) {
+		$score += 20 * $h->{'attacks'};
+		push @why, "$h->{attacks} attacks";
+	}
+	if($h->{'probes'}) {
+		$score += 5 * $h->{'probes'};
+		push @why, "$h->{probes} probes";
+	}
+	if($h->{'agent'}) {
+		$score += 20;
+		push @why, "agent $h->{agent}";
+	}
+	if(($h->{'errors'} >= 10) && ($h->{'errors'} * 2 >= $h->{'total'})) {
+		$score += $h->{'errors'};
+		push @why, "$h->{errors}/$h->{total} requests failed";
+	}
+	if($h->{'peak'} > $opt{'rate'}) {
+		$score += $opt{'threshold'};
+		push @why, "$h->{peak} requests in one minute";
+	}
+
+	return ($score, join(', ', @why));
+}
+
+sub verified_crawler
+{
+	my $ip = shift;
+
+	return 0 unless($opt{'dns'});
+
+	my ($err, @res) = getaddrinfo($ip, undef, { socktype => SOCK_STREAM });
+	return 0 if($err);
+	($err, my $name) = getnameinfo($res[0]{'addr'}, NI_NAMEREQD, NIx_NOSERV);
+	return 0 if($err || ($name !~ $crawler_host));
+
+	# The name must resolve back to the same address
+	($err, @res) = getaddrinfo($name, undef, { socktype => SOCK_STREAM });
+	return 0 if($err);
+
+	my $wanted = to_prefix($ip);
+	foreach my $r(@res) {
+		my ($e, $addr) = getnameinfo($r->{'addr'}, NI_NUMERICHOST, NIx_NOSERV);
+		return 1 if(!$e && ((to_prefix($addr) // '') eq $wanted));
+	}
+	return 0;
+}
+
+sub subnet
+{
+	my $ip = shift;
+
+	return ($ip =~ /:/) ? network($ip, 64) : network($ip, 24);
+}
+
+# The CIDR of the given length containing an address
+sub network
+{
+	my ($ip, $len) = @_;
+	my $family = ($ip =~ /:/) ? AF_INET6 : AF_INET;
+
+	my $bits = unpack('B*', inet_pton($family, $ip));
+	substr($bits, $len) = '0' x (length($bits) - $len);
+	my $addr = Socket::inet_ntop($family, pack('B*', $bits));
+
+	return "$addr/$len";
+}
+
+# Find the smallest registered network containing the address, and who owns it
+sub whois
+{
+	my $ip = shift;
+	foreach my $entry(@whois_cache) {
+		return @{$entry}{qw(cidr owner)} if(covered($hosts{$ip}{'bits'}, $entry->{'prefix'}));
+	}
+
+	# $ip has been through inet_pton, so is safe to pass to a command
+	my @lines;
+	eval {
+		open(my $fin, '-|', 'whois', $ip);
+		@lines = <$fin>;
+		close($fin);
+	};
+	if(!@lines) {
+		print STDERR "whois $ip failed\n";
+		return;
+	}
+
+	my (@cidrs, $owner);
+	foreach my $line(@lines) {
+		if($line =~ /^(?:CIDR|route6?|inet6num|inetnum):\s*(.+?)\s*$/i) {
+			my $value = $1;
+			if($value =~ /^([\d.]+)\s*-\s*([\d.]+)$/) {
+				push @cidrs, Net::CIDR::range2cidr("$1-$2");
+			} else {
+				push @cidrs, split(/\s*,\s*/, $value);
+			}
+		} elsif($line =~ /^(?:OrgName|org-name|owner|netname):\s*(.+?)\s*$/i) {
+			$owner //= $1;
+		}
+	}
+
+	my ($best, $best_prefix);
+	foreach my $cidr(@cidrs) {
+		my ($addr, $len) = split(m{/}, $cidr);
+		next unless(defined($len));
+		# LACNIC abbreviates, e.g. 200.1/16
+		if($addr !~ /:/) {
+			my @octets = split(/\./, $addr);
+			$addr = join('.', @octets, (0) x (4 - @octets));
+		}
+		my $prefix = to_prefix("$addr/$len") // next;
+		next unless(covered($hosts{$ip}{'bits'}, $prefix));
+		if(!defined($best_prefix) || (length($prefix) > length($best_prefix))) {
+			($best, $best_prefix) = ("$addr/$len", $prefix);
+		}
+	}
+	return unless($best);
+
+	push @whois_cache, { prefix => $best_prefix, cidr => $best, owner => $owner };
+	return ($best, $owner);
+}
+
+__END__
+
+=head1 NAME
+
+access2block - suggest addresses to add to the "deny from" list in .htaccess
+
+=head1 SYNOPSIS
+
+access2block [options] access.log [access.log.1 access.log.2.gz ...]
+
+ Options:
+   -H, --htaccess FILE  don't list addresses already denied in FILE
+   -a, --allow CIDR     never block this address or range (repeatable)
+   -t, --threshold N    score at which an address is blocked (default 20)
+   -r, --rate N         requests per minute regarded as a flood (default 300)
+   -w, --whois          use whois to find the ISP's network
+   -m, --min-hosts N    hostile addresses needed to block a range (default 3)
+       --ratio F        proportion of a range's visitors which must be
+                        hostile to block it (default 0.75)
+       --max-prefix N   never block an IPv4 range bigger than /N (default 16)
+       --max-prefix6 N  the same for IPv6 (default 32)
+       --no-dns         don't verify search engine crawlers
+       --apache24       print "Require not ip" instead of "deny from"
+   -v, --verbose
+   -h, --help
+
+=head1 DESCRIPTION
+
+Reads Apache access logs in common or combined format and prints lines to add
+to F<.htaccess>.
+Nothing is changed: review the list before using it.
+
+An address scores 20 for each attack (directory traversal, SQL injection etc.),
+5 for each failed probe for software such as WordPress or F<.env> files,
+20 for using a known scanning tool, one for each failed request if at least half
+of its requests (and at least ten) failed, and the threshold itself if it
+floods the server.
+
+A whole range is suggested when several hostile addresses share it and most of
+the visitors seen from it are hostile.
+The range is the ISP's registered network with C<--whois>, otherwise the /24
+(IPv4) or /64 (IPv6).
+Ranges containing allowed addresses or verified search engines are never
+suggested.
+
+=head1 EXAMPLE
+
+ access2block --whois -H ~/example.com/.htaccess -a 203.0.113.7 \
+     ~/logs/example.com/https/access.log
+
+C<deny from> needs an existing C<Order Allow,Deny> and C<Allow from all>.
+On Apache 2.4 the C<--apache24> lines must go inside a block such as:
+
+ <RequireAll>
+     Require all granted
+     Require not ip 192.0.2.0/24
+ </RequireAll>
+
+=cut

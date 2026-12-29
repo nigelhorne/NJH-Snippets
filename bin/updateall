@@ -6,6 +6,21 @@ use strict;
 
 my $home = File::HomeDir->my_home();
 
+chdir("$home/bandsman.co.uk");
+system('git pull');
+chdir("$home/concert-bands.co.uk");
+system('git pull');
+chdir("$home/nigelhorne.com");
+system('git pull');
+chdir("$home/search.bandsman.co.uk");
+system('git pull');
+chdir("$home/search.concert-bands.co.uk");
+system('git pull');
+chdir("$home/itteilag.com");
+system('git pull');
+chdir("$home/amelia.itteilag.com");
+system('git pull');
+
 if(open(my $fin, '-|', 'locate .git')) {
 	foreach my $line(<$fin>) {
 		chomp $line;
