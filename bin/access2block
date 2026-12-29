@@ -48,9 +48,12 @@ my $probe = qr{
 	(?: wp-login | wp-admin | wp-includes | wp-content | xmlrpc\.php | wlwmanifest
 	| /\.env | /\.git | /\.aws | /\.ssh | /\.svn
 	| phpmyadmin | /pma/ | phpunit | eval-stdin | /vendor/ | /boaform | /HNAP1
-	| /actuator | /solr/ | /manager/html | /owa/ | /autodiscover | /GponForm
+	| /actuator | /solr/ | /manager/html | /owa/auth | /autodiscover | /GponForm
 	| \.(?:php\d?|aspx?|jsp)(?:$|\?) )
 }ix;
+
+# Missing page furniture is a fault in the site, not an attack by the visitor
+my $asset = qr/\.(?:js|css|map|gif|png|jpe?g|webp|svg|ico|woff2?|ttf)(?:$|\?)/i;
 
 # These are attacks whether or not the server answered them
 my $attack = qr{
@@ -63,7 +66,7 @@ my $attack = qr{
 my $bad_agent = qr/sqlmap|nikto|masscan|zgrab|nuclei|dirbuster|gobuster|wpscan|acunetix|nessus|l9explore|l9tcpid/i;
 
 # Crawlers which can be verified by reverse then forward DNS
-my $crawler_agent = qr/googlebot|bingbot|yandex|baiduspider|applebot|duckduckbot|slurp/i;
+my $crawler_agent = qr/googlebot|mediapartners-google|adsbot-google|bingbot|yandex|baiduspider|applebot|duckduckbot|slurp/i;
 my $crawler_host = qr/\.(?:googlebot\.com|google\.com|search\.msn\.com|yandex\.(?:ru|net|com)|baidu\.(?:com|jp)|applebot\.apple\.com|crawl\.yahoo\.net)$/i;
 
 # Companies whose addresses may be running services you want, such as search,
@@ -301,8 +304,9 @@ sub read_logs
 
 			$h->{'total'}++;
 			# Browsers ask for some files unprompted, don't count those
-			$h->{'errors'}++ if(($status =~ /^4/) && ($url !~ /favicon|apple-touch-icon|robots\.txt|\.map$/));
-			$h->{'probes'}++ if(($status >= 300) && ($status != 304) && ($decoded =~ $probe));
+			$h->{'errors'}++ if(($status =~ /^4/) && ($url !~ $asset) && ($url !~ /robots\.txt/));
+			# 301 is a site moving its own pages, but 302 is often to an error page
+			$h->{'probes'}++ if((($status >= 400) || ($status == 302)) && ($url !~ $asset) && ($decoded =~ $probe));
 			$h->{'attacks'}++ if(($decoded =~ $attack) || ($agent =~ /\$\{jndi:|\(\)\s*\{/i));
 			$h->{'agent'} = $1 if($agent =~ /($bad_agent)/);
 			$h->{'crawler'} = 1 if($agent =~ $crawler_agent);
@@ -481,7 +485,8 @@ to F<.htaccess>.
 Nothing is changed: review the list before using it.
 
 An address scores 20 for each attack (directory traversal, SQL injection etc.),
-5 for each failed probe for software such as WordPress or F<.env> files,
+5 for each failed probe for software such as WordPress or F<.env> files
+(missing images, scripts and style sheets are not counted),
 20 for using a known scanning tool, one for each failed request if at least half
 of its requests (and at least ten) failed, and the threshold itself if it
 floods the server.
