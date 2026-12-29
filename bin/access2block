@@ -17,12 +17,13 @@ my %opt = (
 	rate => 300,
 	'min-hosts' => 3,
 	ratio => 0.75,
-	'max-prefix' => 16,
-	'max-prefix6' => 32,
+	'max-prefix' => 22,
+	'max-prefix6' => 48,
 	dns => 1,
+	whois => 1,
 );
 my @allow;
-my @whois_cache;
+my %whois_cache;
 
 GetOptions(\%opt,
 	'htaccess|H=s',
@@ -65,6 +66,22 @@ my $bad_agent = qr/sqlmap|nikto|masscan|zgrab|nuclei|dirbuster|gobuster|wpscan|a
 my $crawler_agent = qr/googlebot|bingbot|yandex|baiduspider|applebot|duckduckbot|slurp/i;
 my $crawler_host = qr/\.(?:googlebot\.com|google\.com|search\.msn\.com|yandex\.(?:ru|net|com)|baidu\.(?:com|jp)|applebot\.apple\.com|crawl\.yahoo\.net)$/i;
 
+# Companies whose addresses may be running services you want, such as search,
+# link previews or content delivery.  These are listed commented out
+my @well_known = (
+	[ Google => qr/\bgoog/i ],
+	[ Anthropic => qr/anthropic/i ],
+	[ OpenAI => qr/openai/i ],
+	[ Microsoft => qr/microsoft|\bmsft\b/i ],
+	[ Amazon => qr/amazon|\baws\b|\bamzn|\bamazo\b/i ],
+	[ Apple => qr/\bapple\b/i ],
+	[ Meta => qr/facebook|\bmeta platforms/i ],
+	[ Cloudflare => qr/cloudflare/i ],
+	[ Akamai => qr/akamai/i ],
+	[ Fastly => qr/fastly/i ],
+	[ Yahoo => qr/\byahoo/i ],
+);
+
 # Never suggest blocking ourselves
 push @allow, qw(127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 ::1/128 fc00::/7 fe80::/10);
 my @allowed = map { to_prefix($_) // die "$0: bad --allow value '$_'\n" } @allow;
@@ -73,7 +90,7 @@ my @denied = $opt{'htaccess'} ? read_htaccess($opt{'htaccess'}) : ();
 my %hosts = read_logs(@ARGV);
 
 # Find the offending addresses
-my (%offenders, @protected);
+my (%offenders, %crawlers, @protected);
 foreach my $ip(sort keys %hosts) {
 	my $h = $hosts{$ip};
 
@@ -87,6 +104,8 @@ foreach my $ip(sort keys %hosts) {
 	if($h->{'crawler'} && verified_crawler($ip)) {
 		print STDERR "$ip: verified search engine, not blocking\n" if($opt{'verbose'});
 		push @protected, $h->{'bits'};
+		# Show those behaving badly, so the user can decide
+		$crawlers{$ip} = "score $score: $why" if(($score >= $opt{'threshold'}) && !covered($h->{'bits'}, @denied));
 		next;
 	}
 	next if($score < $opt{'threshold'});
@@ -98,20 +117,19 @@ foreach my $ip(sort keys %hosts) {
 # Group the offenders by network, to see if a whole range should go
 my (%blocks, %done);
 
-# First try the ISP's network (if --whois), then /24 (IPv4) or /64 (IPv6)
+# First try the ISP's network (unless --no-whois), then /24 (IPv4) or /64 (IPv6)
 foreach my $pass($opt{'whois'} ? 'whois' : (), 'subnet') {
 	my %networks;
 
 	foreach my $ip(keys %offenders) {
 		next if($done{$ip});
-		my ($cidr, $owner) = ($pass eq 'whois') ? whois($ip) : (subnet($ip), undef);
+		my $cidr = ($pass eq 'whois') ? (whois($ip) // {})->{'cidr'} : subnet($ip);
 		next unless($cidr);
-		$networks{$cidr} //= { owner => $owner, ips => [] };
-		push @{$networks{$cidr}{'ips'}}, $ip;
+		push @{$networks{$cidr}}, $ip;
 	}
 
 	foreach my $cidr(sort keys %networks) {
-		my @bad = @{$networks{$cidr}{'ips'}};
+		my @bad = sort @{$networks{$cidr}};
 		next if(@bad < $opt{'min-hosts'});
 
 		my $prefix = to_prefix($cidr);
@@ -130,9 +148,7 @@ foreach my $pass($opt{'whois'} ? 'whois' : (), 'subnet') {
 		my $seen = grep { covered($_->{'bits'}, $prefix) && !covered($_->{'bits'}, @denied) } values %hosts;
 		next if((@bad / $seen) < $opt{'ratio'});
 
-		my $comment = scalar(@bad) . " of $seen addresses seen are hostile";
-		$comment .= " ($networks{$cidr}{owner})" if($networks{$cidr}{'owner'});
-		$blocks{$cidr} = $comment;
+		$blocks{$cidr} = { reason => scalar(@bad) . " of $seen addresses seen are hostile", ips => \@bad };
 		$done{$_} = 1 foreach(@bad);
 	}
 }
@@ -140,16 +156,59 @@ foreach my $pass($opt{'whois'} ? 'whois' : (), 'subnet') {
 foreach my $ip(grep { !$done{$_} } keys %offenders) {
 	# May be inside a range found on an earlier pass
 	next if(covered($hosts{$ip}{'bits'}, map { to_prefix($_) } keys %blocks));
-	$blocks{$ip} = "score $offenders{$ip}{score}: $offenders{$ip}{why}";
+	$blocks{$ip} = { reason => "score $offenders{$ip}{score}: $offenders{$ip}{why}", ips => [ $ip ] };
 }
 
+# Split off the well known companies, grouped by their registered range
+my (%suggested, %known);
+foreach my $block(keys %blocks) {
+	my $info = $opt{'whois'} ? whois($blocks{$block}{'ips'}[0]) : undef;
+
+	if($info && $info->{'known'}) {
+		$known{$info->{'cidr'}}{'info'} = $info;
+		$known{$info->{'cidr'}}{'blocks'}{$block} = $blocks{$block}{'reason'};
+	} else {
+		my $reason = $blocks{$block}{'reason'};
+		$reason .= " ($info->{owner}, $info->{cidr})" if($info);
+		$suggested{$block} = $reason;
+	}
+}
+foreach my $ip(keys %crawlers) {
+	my $info = $opt{'whois'} ? whois($ip) : undef;
+	my $cidr = $info ? $info->{'cidr'} : subnet($ip);
+
+	$known{$cidr}{'info'} //= $info // { cidr => $cidr, known => 'Search engine' };
+	$known{$cidr}{'blocks'}{$ip} = "verified search engine, $crawlers{$ip}";
+}
+
+my $directive = $opt{'apache24'} ? 'Require not ip' : 'deny from';
+
 # Comments must be on their own lines, Apache doesn't allow them after a directive
-foreach my $block(sort { to_prefix($a) cmp to_prefix($b) } keys %blocks) {
-	print "# $blocks{$block}\n",
-		($opt{'apache24'} ? 'Require not ip ' : 'deny from '), "$block\n";
+foreach my $block(by_address(keys %suggested)) {
+	print "# $suggested{$block}\n$directive $block\n";
+}
+
+print "\n# Well known companies - uncomment the lines you want to block\n" if(%known);
+foreach my $cidr(by_address(keys %known)) {
+	my $info = $known{$cidr}{'info'};
+	my $blocks = $known{$cidr}{'blocks'};
+
+	print "\n# $info->{known}: registered range $cidr", ($info->{'owner'} ? " ($info->{owner})" : ''), "\n";
+	foreach my $block(by_address(keys %{$blocks})) {
+		print "# $blocks->{$block}\n#$directive $block\n";
+	}
+	next if($blocks->{$cidr});
+	my ($len) = $cidr =~ m{/(\d+)$};
+	my $size = ($cidr =~ /:/) ? '' : ', ' . 2 ** (32 - $len) . ' addresses';
+	print "# The whole registered range$size\n#$directive $cidr\n";
 }
 
 exit 0;
+
+sub by_address
+{
+	return sort { to_prefix($a) cmp to_prefix($b) } @_;
+}
 
 # Convert an address or CIDR into a string of bits which can be prefix matched.
 # The first character is the address family.
@@ -333,12 +392,12 @@ sub network
 }
 
 # Find the smallest registered network containing the address, and who owns it
+# Returns a reference to { cidr, owner, known }, or undef
 sub whois
 {
 	my $ip = shift;
-	foreach my $entry(@whois_cache) {
-		return @{$entry}{qw(cidr owner)} if(covered($hosts{$ip}{'bits'}, $entry->{'prefix'}));
-	}
+	return $whois_cache{$ip} if(exists($whois_cache{$ip}));
+	$whois_cache{$ip} = undef;
 
 	# $ip has been through inet_pton, so is safe to pass to a command
 	my @lines;
@@ -352,7 +411,7 @@ sub whois
 		return;
 	}
 
-	my (@cidrs, $owner);
+	my (@cidrs, @names, %seen);
 	foreach my $line(@lines) {
 		if($line =~ /^(?:CIDR|route6?|inet6num|inetnum):\s*(.+?)\s*$/i) {
 			my $value = $1;
@@ -362,7 +421,7 @@ sub whois
 				push @cidrs, split(/\s*,\s*/, $value);
 			}
 		} elsif($line =~ /^(?:OrgName|org-name|owner|netname):\s*(.+?)\s*$/i) {
-			$owner //= $1;
+			push @names, $1 unless($seen{lc($1)}++);
 		}
 	}
 
@@ -383,8 +442,10 @@ sub whois
 	}
 	return unless($best);
 
-	push @whois_cache, { prefix => $best_prefix, cidr => $best, owner => $owner };
-	return ($best, $owner);
+	my $owner = join(', ', @names);
+	my @known = map { $_->[0] } grep { $owner =~ $_->[1] } @well_known;
+
+	return $whois_cache{$ip} = { cidr => $best, owner => $owner, known => join(', ', @known) };
 }
 
 __END__
@@ -402,12 +463,12 @@ access2block [options] access.log [access.log.1 access.log.2.gz ...]
    -a, --allow CIDR     never block this address or range (repeatable)
    -t, --threshold N    score at which an address is blocked (default 20)
    -r, --rate N         requests per minute regarded as a flood (default 300)
-   -w, --whois          use whois to find the ISP's network
+       --no-whois       don't use whois to find networks and their owners
    -m, --min-hosts N    hostile addresses needed to block a range (default 3)
        --ratio F        proportion of a range's visitors which must be
                         hostile to block it (default 0.75)
-       --max-prefix N   never block an IPv4 range bigger than /N (default 16)
-       --max-prefix6 N  the same for IPv6 (default 32)
+       --max-prefix N   never block an IPv4 range bigger than /N (default 22)
+       --max-prefix6 N  the same for IPv6 (default 48)
        --no-dns         don't verify search engine crawlers
        --apache24       print "Require not ip" instead of "deny from"
    -v, --verbose
@@ -427,14 +488,19 @@ floods the server.
 
 A whole range is suggested when several hostile addresses share it and most of
 the visitors seen from it are hostile.
-The range is the ISP's registered network with C<--whois>, otherwise the /24
+The range is the ISP's registered network, or failing that the /24
 (IPv4) or /64 (IPv6).
 Ranges containing allowed addresses or verified search engines are never
 suggested.
 
+Addresses belonging to well known companies, such as Google and Anthropic, and
+verified search engines which misbehave, are printed commented out, along with
+the registered range, for you to decide.
+This needs whois, so with C<--no-whois> companies can't be identified.
+
 =head1 EXAMPLE
 
- access2block --whois -H ~/example.com/.htaccess -a 203.0.113.7 \
+ access2block -H ~/example.com/.htaccess -a 203.0.113.7 \
      ~/logs/example.com/https/access.log
 
 C<deny from> needs an existing C<Order Allow,Deny> and C<Allow from all>.
